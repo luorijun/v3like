@@ -18,6 +18,7 @@ internal sealed class MapPanel {
     // Presentation order and labels are independent of enum values.
     private static readonly (MapMode Mode, string Name)[] s_modes = [
         (MapMode.Raw, "编号"),
+        (MapMode.Surface, "轮廓"),
         (MapMode.Terrain, "地形"),
     ];
 

@@ -1,4 +1,4 @@
-param([string]$Text = '地形原始编号 · 调试')
+param([string]$Text = '地形轮廓原始编号 · 调试')
 
 # Bake UI glyphs on Windows. The game ships only the resulting atlas and BMFont metadata.
 $ErrorActionPreference = 'Stop'

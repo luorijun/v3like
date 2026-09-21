@@ -5,7 +5,7 @@ using SurfaceKind = monogame.Asset.SurfaceKind;
 
 namespace monogame.Grid;
 
-internal enum MapMode { Raw = 0, Terrain = 1 }
+internal enum MapMode { Raw = 0, Terrain = 1, Surface = 2 }
 
 internal enum TerrainKind { Plain, Hill, Mountain, ShallowWater, DeepWater }
 
@@ -249,22 +249,28 @@ internal sealed class Map : IDisposable {
 
     private static Color[] CreateDisplayColors(MapMode mode) {
         var colors = new Color[TileCount];
-        if (mode == MapMode.Terrain) {
-            for (var tile = 0; tile < colors.Length; tile++) {
-                colors[tile] = GetTerrainColor(tile);
-            }
-            return colors;
-        }
         for (var tile = 0; tile < colors.Length; tile++) {
-            colors[tile] = CreateIndexColor(tile);
+            colors[tile] = mode switch {
+                MapMode.Raw => CreateIndexColor(tile),
+                MapMode.Surface => GetSurfaceColor(GameManager.Surface.GetKind(tile)),
+                MapMode.Terrain => GetTerrainColor(tile),
+                _ => throw new ArgumentOutOfRangeException(nameof(mode)),
+            };
         }
         return colors;
     }
 
+    private static Color GetSurfaceColor(SurfaceKind surface) => surface switch {
+        SurfaceKind.Land => new Color(160, 160, 160),
+        SurfaceKind.Ocean => new Color(30, 82, 120),
+        SurfaceKind.Lake => new Color(70, 170, 190),
+        _ => throw new InvalidOperationException("Unknown surface category."),
+    };
+
     private static Color GetTerrainColor(int tile) {
         var surface = GameManager.Surface.GetKind(tile);
         // Lake elevation does not describe water depth.
-        if (surface == SurfaceKind.Lake) return new Color(70, 170, 190);
+        if (surface == SurfaceKind.Lake) return GetSurfaceColor(surface);
 
         // Temporary elevation bands; surface identity always takes precedence.
         var height = GameManager.Terrain.GetHeight(tile);
@@ -282,7 +288,7 @@ internal sealed class Map : IDisposable {
             TerrainKind.Hill => new Color(176, 161, 109),
             TerrainKind.Mountain => new Color(146, 119, 93),
             TerrainKind.ShallowWater => new Color(120, 185, 199),
-            TerrainKind.DeepWater => new Color(30, 82, 120),
+            TerrainKind.DeepWater => GetSurfaceColor(surface),
             _ => throw new InvalidOperationException("Unknown terrain category."),
         };
     }
