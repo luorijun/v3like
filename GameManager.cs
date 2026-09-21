@@ -1,8 +1,10 @@
 using System;
+using System.IO;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Content;
 using Microsoft.Xna.Framework.Graphics;
 using monogame.Asset;
+using RenderingLibrary.Graphics;
 
 namespace monogame;
 
@@ -12,6 +14,7 @@ internal static class GameManager {
 
     internal static GraphicsDevice GraphicsDevice { get; private set; }
     internal static Effect SurfaceEffect { get; private set; }
+    internal static BitmapFont Font { get; private set; }
     internal static SurfaceData Surface { get; private set; }
     internal static TerrainData Terrain { get; private set; }
 
@@ -24,6 +27,11 @@ internal static class GameManager {
         var surface = SurfaceReader.Read();
         var terrain = TerrainReader.Read();
         SurfaceEffect = game.Content.Load<Effect>("Effects/TileSurface");
+        var fontPath = Path.Combine(AppContext.BaseDirectory, "Content", "Gui", "font");
+        var fontData = File.ReadAllText(fontPath + ".fnt");
+        var fontTexture = Texture2D.FromFile(game.GraphicsDevice, fontPath + ".png");
+        // The texture-array constructor gives the font ownership of its atlas.
+        Font = new BitmapFont([fontTexture], fontData);
         Surface = surface;
         Terrain = terrain;
         GraphicsDevice = game.GraphicsDevice;
@@ -32,6 +40,8 @@ internal static class GameManager {
 
     // Called after all consumers have released their own resources.
     internal static void Dispose() {
+        Font?.Dispose();
+        Font = null;
         s_content?.Unload();
         s_content = null;
         SurfaceEffect = null;

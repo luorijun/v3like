@@ -4,6 +4,7 @@ using Microsoft.Xna.Framework.Input;
 using monogame.Lod;
 using monogame.Grid;
 using monogame.Debugging;
+using monogame.Gui;
 
 namespace monogame;
 
@@ -40,6 +41,7 @@ public sealed class GameApp : Game {
             ),
             PeakMetric: PeakMetric.FrameInterval
         ));
+        GuiManager.Initialize(this);
         _camera = new OrbitCamera(new(
             Fov: MathHelper.PiOver4,
             Yaw: 0.75f,
@@ -61,6 +63,7 @@ public sealed class GameApp : Game {
             PixelsPerCell: 32,
             Hysteresis: 0.15
         ));
+        GuiManager.Apply(_map);
     }
 
     protected override void Update(GameTime gameTime) {
@@ -68,6 +71,7 @@ public sealed class GameApp : Game {
 
         InputManager.BeforeUpdate();
         Debugger.Update(gameTime);
+        GuiManager.Update(gameTime);
         if (InputManager.IsClick(Keys.Escape, InputFocus.Scene)) {
             Exit();
         }
@@ -92,6 +96,7 @@ public sealed class GameApp : Game {
                 _sphere.Draw(_camera.View, Debugger.RenderOptions);
                 base.Draw(gameTime);
             }
+            GuiManager.Draw();
             Debugger.Draw();
         }
         Debugger.CompleteFrame(_sphere.Metrics);
@@ -100,6 +105,7 @@ public sealed class GameApp : Game {
     protected override void UnloadContent() {
         _sphere.Dispose();
         _map.Dispose();
+        GuiManager.Dispose();
         Debugger.Dispose();
         InputManager.Dispose();
         GameManager.Dispose();

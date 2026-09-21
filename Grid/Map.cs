@@ -1,7 +1,6 @@
 using System;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
-using Microsoft.Xna.Framework.Input;
 using SurfaceKind = monogame.Asset.SurfaceKind;
 
 namespace monogame.Grid;
@@ -115,9 +114,6 @@ internal sealed class Map : IDisposable {
     }
 
     internal void Update(in View view) {
-        if (InputManager.IsClick(Keys.D0, InputFocus.Scene)) SetMode(MapMode.Raw);
-        if (InputManager.IsClick(Keys.D1, InputFocus.Scene)) SetMode(MapMode.Terrain);
-
         if (!InputManager.IsClick(MouseButton.Left, InputFocus.Scene)) return;
 
         var position = InputManager.MousePosition;
@@ -148,7 +144,7 @@ internal sealed class Map : IDisposable {
         }
     }
 
-    private void SetMode(MapMode mode) {
+    internal void SetMode(MapMode mode) {
         if (Mode == mode) return;
         UpdateDisplayColors(0, CreateDisplayColors(mode));
         Mode = mode;
