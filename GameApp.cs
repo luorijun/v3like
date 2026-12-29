@@ -47,7 +47,7 @@ public sealed class GameApp : Game {
             Yaw: 0.75f,
             Pitch: 0.35f,
             Height: 1.8f,
-            MinHeight: 0.01f,
+            MinHeight: 0.02f,
             MaxHeight: 3.0f,
             RotateSpeed: 0.005f,
             ZoomSpeed: 0.0012f,
@@ -56,7 +56,7 @@ public sealed class GameApp : Game {
         ));
         _map = new Map(new(
             Mode: MapMode.Terrain,
-            BorderWidth: 0.15f
+            BorderWidth: 2.0f
         ));
         _sphere = new Sphere(new(
             MeshResolution: 16,

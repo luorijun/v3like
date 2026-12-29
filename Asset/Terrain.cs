@@ -11,12 +11,13 @@ using System.Threading.Tasks;
 
 namespace monogame.Asset;
 
+internal enum TerrainKind : byte { Plain = 0, Hill = 1, Mountain = 2, ShallowWater = 3, DeepWater = 4 }
+
 internal static class TerrainFormat {
-    // Little-endian: ASCII TERR, UInt32 version, Int32 frequency, followed by Brotli-compressed:
-    // 1) delta-encoded Int16 elevations (meters), 2) UInt16 intra-tile relief (max - min meters).
-    // Version 2 uses the cubic equal-area spherical warp and stores grid Frequency in the header.
+    // Little-endian: ASCII TERR, UInt32 version, Int32 frequency, then Brotli-compressed TerrainKind bytes per TileId.
+    // Version 3 stores offline five-class terrain categories derived with the cubic equal-area spherical warp.
     internal const uint Magic = 0x52524554;
-    internal const uint Version = 2;
+    internal const uint Version = 3;
     internal const int HeaderSize = sizeof(uint) * 2 + sizeof(int);
 }
 
@@ -51,27 +52,22 @@ internal static class TerrainReader {
         }
 
         var tileCount = 10 * frequency * frequency + 2;
-        var heights = new short[tileCount];
-        var reliefs = new ushort[tileCount];
-
+        var kinds = new TerrainKind[tileCount];
         using (var brotli = new BrotliStream(stream, CompressionMode.Decompress, leaveOpen: true)) {
-            brotli.ReadExactly(MemoryMarshal.AsBytes(heights.AsSpan()));
-            brotli.ReadExactly(MemoryMarshal.AsBytes(reliefs.AsSpan()));
+            brotli.ReadExactly(MemoryMarshal.AsBytes(kinds.AsSpan()));
             if (brotli.ReadByte() != -1) {
                 throw new InvalidDataException($"Terrain asset '{path}' has unexpected trailing payload bytes.");
             }
         }
 
-        if (!BitConverter.IsLittleEndian) {
-            BinaryPrimitives.ReverseEndianness(heights, heights);
-            BinaryPrimitives.ReverseEndianness(reliefs, reliefs);
+        for (var tile = 0; tile < kinds.Length; tile++) {
+            var value = (byte)kinds[tile];
+            if (value > (byte)TerrainKind.DeepWater) {
+                throw new InvalidDataException($"Terrain asset '{path}' has invalid category {value} for TileId {tile}.");
+            }
         }
 
-        for (var tile = 1; tile < heights.Length; tile++) {
-            heights[tile] = unchecked((short)(heights[tile] + heights[tile - 1]));
-        }
-
-        return new TerrainData(frequency, heights, reliefs);
+        return new TerrainData(frequency, kinds);
     }
 }
 
@@ -83,34 +79,26 @@ internal static class TerrainWriter {
         }
         reliefSource = Path.GetFullPath(reliefSource);
         if (!File.Exists(reliefSource)) throw new FileNotFoundException("Terrain source was not found.", reliefSource);
-        if (!string.IsNullOrWhiteSpace(maskSource)) {
-            maskSource = Path.GetFullPath(maskSource);
-            if (!File.Exists(maskSource)) throw new FileNotFoundException("Mask source was not found.", maskSource);
+        if (string.IsNullOrWhiteSpace(maskSource)) {
+            throw new ArgumentException("Mask source is required to classify terrain.", nameof(maskSource));
         }
+        maskSource = Path.GetFullPath(maskSource);
+        if (!File.Exists(maskSource)) throw new FileNotFoundException("Mask source was not found.", maskSource);
 
         var grid = new SphereGrid(frequency);
         var sw = Stopwatch.StartNew();
         Console.WriteLine($"Sampling {reliefSource} onto F={frequency} ({grid.TileCount:N0} tiles)...");
-        var (heights, reliefs, fallbackCount) = await Gmt.SampleTerrain(grid, reliefSource, maskSource);
+        var (kinds, fallbackCount) = await Gmt.SampleTerrain(grid, reliefSource, maskSource);
 
-        short minHeight = short.MaxValue, maxHeight = short.MinValue;
-        ushort maxRelief = 0;
-        for (var tile = 0; tile < heights.Length; tile++) {
-            var h = heights[tile];
-            var r = reliefs[tile];
-            if (h < minHeight) minHeight = h;
-            if (h > maxHeight) maxHeight = h;
-            if (r > maxRelief) maxRelief = r;
-        }
-
-        var deltas = new short[heights.Length];
-        deltas[0] = heights[0];
-        for (var tile = 1; tile < heights.Length; tile++) {
-            deltas[tile] = unchecked((short)(heights[tile] - heights[tile - 1]));
-        }
-        if (!BitConverter.IsLittleEndian) {
-            BinaryPrimitives.ReverseEndianness(deltas, deltas);
-            BinaryPrimitives.ReverseEndianness(reliefs, reliefs);
+        int plainCount = 0, hillCount = 0, mountainCount = 0, shallowCount = 0, deepCount = 0;
+        for (var tile = 0; tile < kinds.Length; tile++) {
+            switch (kinds[tile]) {
+                case TerrainKind.Plain: plainCount++; break;
+                case TerrainKind.Hill: hillCount++; break;
+                case TerrainKind.Mountain: mountainCount++; break;
+                case TerrainKind.ShallowWater: shallowCount++; break;
+                case TerrainKind.DeepWater: deepCount++; break;
+            }
         }
 
         var path = Path.GetFullPath(Path.Combine("Content", "terrain.bin"));
@@ -125,8 +113,7 @@ internal static class TerrainWriter {
                 stream.Write(header);
 
                 using var brotli = new BrotliStream(stream, new BrotliCompressionOptions { Quality = 5 }, leaveOpen: true);
-                brotli.Write(MemoryMarshal.AsBytes(deltas.AsSpan()));
-                brotli.Write(MemoryMarshal.AsBytes(reliefs.AsSpan()));
+                brotli.Write(MemoryMarshal.AsBytes(kinds.AsSpan()));
             }
             File.Move(temp, path, overwrite: true);
         }
@@ -137,7 +124,7 @@ internal static class TerrainWriter {
         sw.Stop();
         var fileBytes = new FileInfo(path).Length;
         Console.WriteLine(
-            $"Wrote {heights.Length:N0} elevations/reliefs (Height={minHeight}..{maxHeight}m, MaxRelief={maxRelief}m, Fallbacks={fallbackCount:N0}) "
+            $"Wrote {kinds.Length:N0} terrain categories (Plain={plainCount:N0}, Hill={hillCount:N0}, Mountain={mountainCount:N0}, ShallowWater={shallowCount:N0}, DeepWater={deepCount:N0}, Fallbacks={fallbackCount:N0}) "
             + $"to {path} ({fileBytes:N0} bytes) in {sw.Elapsed.TotalSeconds:F2}s."
         );
     }
@@ -145,18 +132,15 @@ internal static class TerrainWriter {
 #endif
 
 internal sealed class TerrainData {
-    private readonly short[] _heights;
-    private readonly ushort[] _reliefs;
+    private readonly TerrainKind[] _kinds;
 
     internal int Frequency { get; }
-    internal int Count => _heights.Length;
+    internal int Count => _kinds.Length;
 
-    internal TerrainData(int frequency, short[] heights, ushort[] reliefs) {
+    internal TerrainData(int frequency, TerrainKind[] kinds) {
         Frequency = frequency;
-        _heights = heights;
-        _reliefs = reliefs;
+        _kinds = kinds;
     }
 
-    internal short GetHeight(int tileId) => _heights[tileId];
-    internal ushort GetRelief(int tileId) => _reliefs[tileId];
+    internal TerrainKind GetKind(int tileId) => _kinds[tileId];
 }

@@ -3,14 +3,13 @@ using System.Numerics;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using SurfaceKind = monogame.Asset.SurfaceKind;
+using TerrainKind = monogame.Asset.TerrainKind;
 using Vector3 = Microsoft.Xna.Framework.Vector3;
 using Vector4 = Microsoft.Xna.Framework.Vector4;
 
 namespace monogame.Grid;
 
 internal enum MapMode { Raw = 0, Terrain = 1, Surface = 2 }
-
-internal enum TerrainKind { Plain, Hill, Mountain, ShallowWater, DeepWater }
 
 // Owns tile interaction and display data. Shared assets belong to GameManager.
 internal sealed class Map : IDisposable {
@@ -26,6 +25,7 @@ internal sealed class Map : IDisposable {
     private readonly EffectParameter _tileSelectedParameter;
     private readonly EffectParameter _borderEdgesParameter;
     private readonly EffectParameter _borderCountParameter;
+    private readonly EffectParameter _borderWidthParameter;
     private readonly Vector4[] _borderEdges = new Vector4[SphereGrid.MaximumNeighborCount];
     private float _borderWidth;
     private int _borderCount;
@@ -33,12 +33,12 @@ internal sealed class Map : IDisposable {
     internal MapMode Mode { get; private set; }
     internal int? TileSelected { get; private set; }
 
-    // Fraction of each edge's spherical distance to the tile center.
+    // Selection border width in screen pixels, clamped per edge to a fraction of the tile radius.
     internal float BorderWidth {
         get => _borderWidth;
         set {
-            if (!float.IsFinite(value) || value < 0 || value > 1) {
-                throw new ArgumentOutOfRangeException(nameof(value), "BorderWidth must be between 0 and 1.");
+            if (!float.IsFinite(value) || value < 0) {
+                throw new ArgumentOutOfRangeException(nameof(value), "BorderWidth must be finite and non-negative.");
             }
             if (_borderWidth == value) return;
             _borderWidth = value;
@@ -68,6 +68,7 @@ internal sealed class Map : IDisposable {
         _tileSelectedParameter = GetRequiredParameter(effect, "TileSelected");
         _borderEdgesParameter = GetRequiredParameter(effect, "BorderEdges");
         _borderCountParameter = GetRequiredParameter(effect, "BorderCount");
+        _borderWidthParameter = GetRequiredParameter(effect, "BorderWidth");
 
         var tables = SphereGrid.GpuFaceTables;
         GetRequiredParameter(effect, "FacePlanes").SetValue(tables.Planes);
@@ -115,18 +116,26 @@ internal sealed class Map : IDisposable {
         _borderCount = 0;
         if (TileSelected is not int tile || _borderWidth == 0) return;
 
-        var center = _grid.GetCenter(tile);
+        // Re-normalize in double before differencing nearby centers so float32 radial rounding
+        // noise is not amplified by the inverse edge chord length into a tilted bisector plane.
+        var (cx, cy, cz) = NormalizeDouble(_grid.GetCenter(tile));
         Span<int> neighbors = stackalloc int[SphereGrid.MaximumNeighborCount];
         var count = _grid.GetNeighbors(tile, neighbors);
         for (var index = 0; index < count; index++) {
-            var normal = Vector3.Normalize(center - _grid.GetCenter(neighbors[index]));
-            // asin(dot(direction, normal)) is the signed angular distance to
-            // the great-circle edge. Precompute its threshold for all pixels.
-            var centerSine = (double)center.X * normal.X
-                + (double)center.Y * normal.Y + (double)center.Z * normal.Z;
-            var threshold = (float)Math.Sin(_borderWidth * Math.Asin(Math.Clamp(centerSine, 0.0, 1.0)));
-            _borderEdges[_borderCount++] = new Vector4(normal, threshold);
+            var (nx, ny, nz) = NormalizeDouble(_grid.GetCenter(neighbors[index]));
+            var (bx, by, bz) = NormalizeDouble(cx - nx, cy - ny, cz - nz);
+            // Store exact unit bisector normal and center-to-edge sine for GPU pixel-space clamping.
+            var centerSine = (float)Math.Clamp(cx * bx + cy * by + cz * bz, 0.0, 1.0);
+            _borderEdges[_borderCount++] = new Vector4((float)bx, (float)by, (float)bz, centerSine);
         }
+    }
+
+    private static (double X, double Y, double Z) NormalizeDouble(in Vector3 vector) =>
+        NormalizeDouble(vector.X, vector.Y, vector.Z);
+
+    private static (double X, double Y, double Z) NormalizeDouble(double x, double y, double z) {
+        var inverseLength = 1.0 / Math.Sqrt(x * x + y * y + z * z);
+        return (x * inverseLength, y * inverseLength, z * inverseLength);
     }
 
     internal void SetMode(MapMode mode) {
@@ -144,6 +153,7 @@ internal sealed class Map : IDisposable {
         _tileSelectedParameter.SetValue(TileSelected ?? -1);
         _borderEdgesParameter.SetValue(_borderEdges);
         _borderCountParameter.SetValue(_borderCount);
+        _borderWidthParameter.SetValue(_borderWidth);
     }
 
     // Call on the graphics thread before drawing.
@@ -191,7 +201,7 @@ internal sealed class Map : IDisposable {
     }
 
     private static Color GetSurfaceColor(SurfaceKind surface) => surface switch {
-        SurfaceKind.Land => new Color(160, 160, 160),
+        SurfaceKind.Land => new Color(83, 117, 76),
         SurfaceKind.Ocean => new Color(30, 82, 120),
         SurfaceKind.Lake => new Color(70, 170, 190),
         _ => throw new InvalidOperationException("Unknown surface category."),
@@ -202,23 +212,12 @@ internal sealed class Map : IDisposable {
         // Lake elevation does not describe water depth.
         if (surface == SurfaceKind.Lake) return GetSurfaceColor(surface);
 
-        // Temporary elevation bands; surface identity always takes precedence.
-        var height = GameManager.Terrain.GetHeight(tile);
-        var kind = surface switch {
-            SurfaceKind.Land => height switch {
-                < 200 => TerrainKind.Plain,
-                < 500 => TerrainKind.Hill,
-                _ => TerrainKind.Mountain,
-            },
-            SurfaceKind.Ocean => height >= -200 ? TerrainKind.ShallowWater : TerrainKind.DeepWater,
-            _ => throw new InvalidOperationException("Unknown surface category."),
-        };
-        return kind switch {
+        return GameManager.Terrain.GetKind(tile) switch {
             TerrainKind.Plain => new Color(83, 117, 76),
             TerrainKind.Hill => new Color(176, 161, 109),
             TerrainKind.Mountain => new Color(146, 119, 93),
             TerrainKind.ShallowWater => new Color(120, 185, 199),
-            TerrainKind.DeepWater => GetSurfaceColor(surface),
+            TerrainKind.DeepWater => GetSurfaceColor(SurfaceKind.Ocean),
             _ => throw new InvalidOperationException("Unknown terrain category."),
         };
     }

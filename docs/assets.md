@@ -62,7 +62,7 @@ Get-FileHash artifacts/terrain/earth-relief-01m.nc -Algorithm SHA256
 
 ### 3. 生成资产
 
-源文件准备完成后，执行对应命令。更新 `surface.bin` 与 `terrain.bin` 时应使用相同的网格频率（可选 `[frequency]` 参数，默认 `1432`）；传入掩膜源文件可确保地形统计严格隔离海岸两侧的陆地与海底样本：
+源文件准备完成后，执行对应命令。更新 `surface.bin` 与 `terrain.bin` 时应使用相同的网格频率（可选 `[frequency]` 参数，默认 `1432`）；生成 `terrain.bin` 时需同时传入掩膜源文件，以按海陆归属进行离线地貌分类并严格隔离海岸两侧的陆地与海底样本：
 
 掩膜：
 

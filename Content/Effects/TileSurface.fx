@@ -8,6 +8,7 @@ int TileColorsWidth;
 int TileSelected;
 float4 BorderEdges[6];
 int BorderCount;
+float BorderWidth;
 float4 FacePlanes[20];
 float4 FaceVertexA[20];
 float4 FaceVertexB[20];
@@ -23,6 +24,23 @@ static const int3 NeighborOffsets[6] = {
     int3(-1, 1, 0),
     int3(-1, 0, 1),
     int3(0, -1, 1)
+};
+
+// 0..3: 4x RGSS; 4..12: 9x rotated stratified grid (1/(3*sqrt(10)) step).
+static const float2 SubSamples[13] = {
+    float2( 0.125,  0.375),
+    float2( 0.375, -0.125),
+    float2(-0.125, -0.375),
+    float2(-0.375,  0.125),
+    float2(-0.2108185, -0.4216370),
+    float2( 0.1054093, -0.3162278),
+    float2( 0.4216370, -0.2108185),
+    float2(-0.3162278, -0.1054093),
+    float2( 0.0000000,  0.0000000),
+    float2( 0.3162278,  0.1054093),
+    float2(-0.4216370,  0.2108185),
+    float2(-0.1054093,  0.3162278),
+    float2( 0.2108185,  0.4216370)
 };
 
 struct VertexShaderInput
@@ -173,22 +191,63 @@ float4 TilePixelShaderFunction(VertexShaderOutput input) : COLOR0
     tangents.x = abs(facePoint.x) == 1 ? facePoint.x : tangents.x;
     tangents.y = abs(facePoint.y) == 1 ? facePoint.y : tangents.y;
     float3 unitDirection = normalize(mul(float4(tangents.x, 1, -tangents.y, 0), FaceOrientation).xyz);
-    int tile = LocateGpuTile(unitDirection);
-    if (tile < 0) return float4(1, 0, 1, 1);
-    float4 color = TileDisplayColors.Load(int3((uint)tile % (uint)TileColorsWidth, (uint)tile / (uint)TileColorsWidth, 0));
-    if (tile == TileSelected)
+
+    // Derivatives must execute outside dynamic branches so 2x2 quad helpers stay valid.
+    float3 dUdx = ddx(unitDirection);
+    float3 dUdy = ddy(unitDirection);
+    float lenX = length(dUdx);
+    float lenY = length(dUdy);
+    float pixelAngle = max(lenX, lenY);
+    // Average geodesic hex spacing on the unit sphere is ~1.2046 / F.
+    float tilesPerPixel = pixelAngle * (GridFrequency * (1.0 / 1.2046));
+
+    float3 stepX = dUdx * min(1.0, 0.08 / max(lenX, 1e-7));
+    float3 stepY = dUdy * min(1.0, 0.08 / max(lenY, 1e-7));
+    int start = tilesPerPixel <= 0.35 ? 8 : (tilesPerPixel <= 1.40 ? 0 : 4);
+    int count = tilesPerPixel <= 0.35 ? 1 : (tilesPerPixel <= 1.40 ? 4 : 9);
+
+    float3 accum = 0;
+    int firstTile = -1;
+    [loop] for (int s = 0; s < count; s++)
     {
-        color.rgb = lerp(color.rgb, float3(1, 1, 1), 0.16);
+        float2 offset = SubSamples[start + s];
+        float3 sampleDir = count == 1
+            ? unitDirection
+            : normalize(unitDirection + offset.x * stepX + offset.y * stepY);
+        int tile = LocateGpuTile(sampleDir);
+        if (s == 0) firstTile = tile;
+        if (tile < 0)
+        {
+            accum += float3(1, 0, 1);
+            continue;
+        }
+        float3 rgb = TileDisplayColors.Load(int3((uint)tile % (uint)TileColorsWidth, (uint)tile / (uint)TileColorsWidth, 0)).rgb;
+        if (tile == TileSelected && count > 1)
+        {
+            rgb = lerp(rgb, float3(1, 1, 1), 0.50);
+        }
+        accum += rgb;
+    }
+
+    float3 rgb = accum / count;
+    if (count == 1 && firstTile >= 0 && firstTile == TileSelected)
+    {
+        rgb = lerp(rgb, float3(1, 1, 1), 0.16);
         float border = 0;
         [loop] for (int edge = 0; edge < BorderCount; edge++)
         {
-            // Sine-distance ratio approximates the angular ratio for these small tiles.
-            float ratio = dot(unitDirection, BorderEdges[edge].xyz) / BorderEdges[edge].w;
-            border = max(border, 1 - smoothstep(0, 1, ratio));
+            float4 edgePlane = BorderEdges[edge];
+            float dist = dot(unitDirection, edgePlane.xyz);
+            float gx = dot(dUdx, edgePlane.xyz);
+            float gy = dot(dUdy, edgePlane.xyz);
+            float pxStep = max(sqrt(gx * gx + gy * gy), 1e-7);
+            float width = min(BorderWidth * pxStep, edgePlane.w * 0.35);
+            float edgeAlpha = 1.0 - smoothstep(max(0.0, width - pxStep), max(width, 1e-7), dist);
+            border = max(border, edgeAlpha);
         }
-        color.rgb = lerp(color.rgb, float3(1, 1, 1), border);
+        rgb = lerp(rgb, float3(1, 1, 1), border);
     }
-    return color;
+    return float4(rgb, 1.0);
 }
 
 technique TileSurface

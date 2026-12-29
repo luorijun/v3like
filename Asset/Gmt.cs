@@ -16,6 +16,12 @@ namespace monogame.Asset;
 internal static class Gmt {
     private const int NativeHeaderSize = 892;
     private const double GeographicTolerance = 1e-6;
+    private const short ShallowWaterDepthMeters = -200;
+    private const double NeighborSlopeFactor = 1.5;
+    private const double HighAltitudeThresholdMeters = 2500.0;
+    private const double HighAltitudeReliefFactor = 0.06;
+    private const double PlainMaxReliefMeters = 85.0;
+    private const double HillMaxReliefMeters = 300.0;
     private static readonly string s_gmtExecutable = ResolveGmtExecutable();
 
     internal readonly record struct RasterInfo(
@@ -124,23 +130,21 @@ internal static class Gmt {
         return (kinds, fallbackCount);
     }
 
-    internal static async Task<(short[] Heights, ushort[] Reliefs, int FallbackCount)> SampleTerrain(
+    internal static async Task<(TerrainKind[] Kinds, int FallbackCount)> SampleTerrain(
         SphereGrid grid,
         string reliefSource,
         string maskSource
     ) {
-        var tileCount = grid.TileCount;
-        SurfaceKind[] tileKinds = null;
-        RasterInfo maskInfo = default;
-        sbyte[] maskData = null;
-
-        if (!string.IsNullOrWhiteSpace(maskSource)) {
-            (maskInfo, maskData) = await ReadNativeGrid<sbyte>(maskSource, "bb");
-            tileKinds = AggregateSurfaceKinds(grid, maskInfo, maskData, out _);
+        if (string.IsNullOrWhiteSpace(maskSource)) {
+            throw new ArgumentException("Mask source is required to classify terrain.", nameof(maskSource));
         }
 
+        var tileCount = grid.TileCount;
+        var (maskInfo, maskData) = await ReadNativeGrid<sbyte>(maskSource, "bb");
+        var surfaceKinds = AggregateSurfaceKinds(grid, maskInfo, maskData, out _);
+
         var (reliefInfo, reliefData) = await ReadNativeGrid<short>(reliefSource, "bs");
-        var sameGrid = maskData is not null && maskInfo.MatchesGrid(reliefInfo);
+        var sameGrid = maskInfo.MatchesGrid(reliefInfo);
 
         var weightedSum = new float[tileCount];
         var weightSum = new float[tileCount];
@@ -179,11 +183,9 @@ internal static class Gmt {
                     );
                     var tile = grid.LocateHinted(unitDirection, ref faceHint, ref hi, ref hj, ref hk);
 
-                    if (tileKinds is not null && maskData is not null) {
-                        var maskIdx = sameGrid ? offset : maskInfo.GetNearestIndex(unitDirection);
-                        if (MapMaskCategory(maskData[maskIdx], maskIdx) != tileKinds[tile]) {
-                            continue;
-                        }
+                    var maskIdx = sameGrid ? offset : maskInfo.GetNearestIndex(unitDirection);
+                    if (MapMaskCategory(maskData[maskIdx], maskIdx) != surfaceKinds[tile]) {
+                        continue;
                     }
 
                     weightedSum[tile] += areaWeight * h;
@@ -215,7 +217,71 @@ internal static class Gmt {
             reliefs[tile] = (ushort)Math.Clamp(span, 0, ushort.MaxValue);
         }
 
-        return (heights, reliefs, fallbackCount);
+        var kinds = ClassifyTerrain(grid, surfaceKinds, heights, reliefs);
+        return (kinds, fallbackCount);
+    }
+
+    private static TerrainKind[] ClassifyTerrain(
+        SphereGrid grid,
+        SurfaceKind[] surfaceKinds,
+        short[] heights,
+        ushort[] reliefs
+    ) {
+        var kinds = new TerrainKind[grid.TileCount];
+        Parallel.For(0, kinds.Length, tile => {
+            kinds[tile] = ClassifyTile(grid, surfaceKinds, heights, reliefs, tile);
+        });
+        return kinds;
+    }
+
+    private static TerrainKind ClassifyTile(
+        SphereGrid grid,
+        SurfaceKind[] surfaceKinds,
+        short[] heights,
+        ushort[] reliefs,
+        int tile
+    ) {
+        return surfaceKinds[tile] switch {
+            SurfaceKind.Ocean => heights[tile] >= ShallowWaterDepthMeters
+                ? TerrainKind.ShallowWater
+                : TerrainKind.DeepWater,
+            // Lakes have no bathymetry source yet and are kept distinct via SurfaceKind at render time.
+            SurfaceKind.Lake => TerrainKind.ShallowWater,
+            SurfaceKind.Land => ClassifyLandTile(grid, surfaceKinds, heights, reliefs, tile),
+            _ => throw new InvalidOperationException($"Unknown surface category {surfaceKinds[tile]} for TileId {tile}."),
+        };
+    }
+
+    private static TerrainKind ClassifyLandTile(
+        SphereGrid grid,
+        SurfaceKind[] surfaceKinds,
+        short[] heights,
+        ushort[] reliefs,
+        int tile
+    ) {
+        Span<int> neighbors = stackalloc int[SphereGrid.MaximumNeighborCount];
+        var neighborCount = grid.GetNeighbors(tile, neighbors);
+        var centerHeight = heights[tile];
+        double sumSq = 0.0;
+        var landNeighbors = 0;
+
+        for (var index = 0; index < neighborCount; index++) {
+            var neighbor = neighbors[index];
+            if (surfaceKinds[neighbor] != SurfaceKind.Land) {
+                continue;
+            }
+
+            double diff = heights[neighbor] - centerHeight;
+            sumSq += diff * diff;
+            landNeighbors++;
+        }
+
+        var rmsSlope = landNeighbors > 0 ? Math.Sqrt(sumSq / landNeighbors) : 0.0;
+        var highAltitudeBoost = Math.Max(0.0, (centerHeight - HighAltitudeThresholdMeters) * HighAltitudeReliefFactor);
+        var score = Math.Max((double)reliefs[tile], NeighborSlopeFactor * rmsSlope) + highAltitudeBoost;
+
+        if (score < PlainMaxReliefMeters) return TerrainKind.Plain;
+        return score < HillMaxReliefMeters ? TerrainKind.Hill : TerrainKind.Mountain;
     }
 
     private static SurfaceKind[] AggregateSurfaceKinds(
