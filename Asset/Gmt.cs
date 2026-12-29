@@ -10,10 +10,10 @@ namespace monogame.Asset;
 // Shared coordinate export and nearest-neighbor sampling for offline asset writers.
 internal static class Gmt {
     internal static void ExportCenters(string path) {
-        var centers = Map.CreateTileCenters();
+        var grid = new SphereGrid(Map.Frequency);
         using var writer = new StreamWriter(path);
-        for (var tile = 0; tile < centers.Length; tile++) {
-            var p = centers[tile];
+        for (var tile = 0; tile < grid.TileCount; tile++) {
+            var p = grid.GetCenter(tile);
             var lon = Math.Atan2(-p.Z, p.X) * 180.0 / Math.PI;
             var lat = Math.Atan2(p.Y, Math.Sqrt((double)p.X * p.X + (double)p.Z * p.Z))
                 * 180.0 / Math.PI;

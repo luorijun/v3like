@@ -1,5 +1,7 @@
 using System;
+using System.Buffers.Binary;
 using System.IO;
+using System.Runtime.InteropServices;
 using monogame.Grid;
 #if DEBUG
 using System.Globalization;
@@ -38,8 +40,9 @@ internal static class TerrainReader {
         }
 
         var heights = new short[Map.TileCount];
-        for (var tile = 0; tile < heights.Length; tile++) {
-            heights[tile] = reader.ReadInt16();
+        stream.ReadExactly(MemoryMarshal.AsBytes(heights.AsSpan()));
+        if (!BitConverter.IsLittleEndian) {
+            BinaryPrimitives.ReverseEndianness(heights, heights);
         }
         return new TerrainData(heights);
     }

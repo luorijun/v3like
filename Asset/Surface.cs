@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Runtime.InteropServices;
 using monogame.Grid;
 #if DEBUG
 using System.Globalization;
@@ -39,12 +40,12 @@ internal static class SurfaceReader {
             throw new InvalidDataException($"Surface asset '{path}' has length {stream.Length}; expected {length} bytes.");
         }
         var kinds = new SurfaceKind[Map.TileCount];
+        stream.ReadExactly(MemoryMarshal.AsBytes(kinds.AsSpan()));
         for (var tile = 0; tile < kinds.Length; tile++) {
-            var value = reader.ReadByte();
+            var value = (byte)kinds[tile];
             if (value > (byte)SurfaceKind.Lake) {
                 throw new InvalidDataException($"Surface asset '{path}' has invalid category {value} for TileId {tile}.");
             }
-            kinds[tile] = (SurfaceKind)value;
         }
         return new SurfaceData(kinds);
     }

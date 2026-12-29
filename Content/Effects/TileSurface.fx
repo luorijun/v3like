@@ -4,14 +4,26 @@ float2 ChunkPosition;
 float ChunkSize;
 float3 SurfaceColor;
 int GridFrequency;
-int GridDataWidth;
+int TileColorsWidth;
 int TileSelected;
 float4 BorderEdges[6];
 int BorderCount;
-Texture2D GridTiles;
-Texture2D GridSeeds;
-Texture2D GridFaces;
+float4 FacePlanes[20];
+float4 FaceVertexA[20];
+float4 FaceVertexB[20];
+float4 FaceVertexC[20];
+float4 FaceProjectionCoeff[20];
+float4 FaceEdges[20];
 Texture2D TileDisplayColors;
+
+static const int3 NeighborOffsets[6] = {
+    int3(1, -1, 0),
+    int3(1, 0, -1),
+    int3(0, 1, -1),
+    int3(-1, 1, 0),
+    int3(-1, 0, 1),
+    int3(0, -1, 1)
+};
 
 struct VertexShaderInput
 {
@@ -44,70 +56,97 @@ float4 SolidPixelShaderFunction(VertexShaderOutput input) : COLOR0
     return float4(SurfaceColor, 1.0);
 }
 
-float4 LoadTileData(int index)
+int ResolveEdgeTileId(int first, int second, int edgeId, int firstWeight, int secondWeight)
 {
-    return GridTiles.Load(int3((uint)index % (uint)GridDataWidth, (uint)index / (uint)GridDataWidth, 0));
+    int t = first < second ? secondWeight : firstWeight;
+    return 12 + edgeId * (GridFrequency - 1) + t - 1;
 }
 
-int LocateGpuTile(float3 direction)
+int GetTileId(int face, int3 coord)
+{
+    int a = (int)FaceVertexA[face].w;
+    int b = (int)FaceVertexB[face].w;
+    int c = (int)FaceVertexC[face].w;
+    if (coord.x == GridFrequency) return a;
+    if (coord.y == GridFrequency) return b;
+    if (coord.z == GridFrequency) return c;
+
+    int3 edges = (int3)FaceEdges[face].xyz;
+    if (coord.z == 0) return ResolveEdgeTileId(a, b, edges.x, coord.x, coord.y);
+    if (coord.y == 0) return ResolveEdgeTileId(a, c, edges.y, coord.x, coord.z);
+    if (coord.x == 0) return ResolveEdgeTileId(b, c, edges.z, coord.y, coord.z);
+
+    int edgeInterior = GridFrequency - 1;
+    int faceInterior = (edgeInterior * (GridFrequency - 2)) >> 1;
+    int faceInteriorStart = 12 + 30 * edgeInterior;
+    int rank = (coord.x - 1) * edgeInterior - (((coord.x - 1) * coord.x) >> 1) + coord.y - 1;
+    return faceInteriorStart + face * faceInterior + rank;
+}
+
+int LocateGpuTile(float3 unitDirection)
 {
     int face = 0;
-    float maximumDot = dot(direction, GridFaces.Load(int3(0, 0, 0)).xyz);
+    float maximumDot = dot(unitDirection, FacePlanes[0].xyz);
     [unroll] for (int index = 1; index < 20; index++)
     {
-        float score = dot(direction, GridFaces.Load(int3(0, index, 0)).xyz);
+        float score = dot(unitDirection, FacePlanes[index].xyz);
         if (score > maximumDot) { maximumDot = score; face = index; }
     }
 
-    float4 plane = GridFaces.Load(int3(0, face, 0));
-    float3 offset = direction * (plane.w / dot(plane.xyz, direction))
-        - GridFaces.Load(int3(1, face, 0)).xyz;
-    float dot20 = dot(offset, GridFaces.Load(int3(2, face, 0)).xyz);
-    float dot21 = dot(offset, GridFaces.Load(int3(3, face, 0)).xyz);
-    float4 coefficients = GridFaces.Load(int3(4, face, 0));
-    float b = (coefficients.z * dot20 - coefficients.y * dot21) * coefficients.w;
-    float c = (coefficients.x * dot21 - coefficients.y * dot20) * coefficients.w;
-    float3 weights = max(float3(1 - b - c, b, c), 0);
+    float4 plane = FacePlanes[face];
+    float3 a = FaceVertexA[face].xyz;
+    float3 b = FaceVertexB[face].xyz;
+    float3 c = FaceVertexC[face].xyz;
+    float3 ab = b - a;
+    float3 ac = c - a;
+    float3 bc = c - b;
+    float3 offset = unitDirection * (plane.w / dot(plane.xyz, unitDirection)) - a;
+    float dot20 = dot(offset, ab);
+    float dot21 = dot(offset, ac);
+    float4 coefficients = FaceProjectionCoeff[face];
+    float bWeight = (coefficients.z * dot20 - coefficients.y * dot21) * coefficients.w;
+    float cWeight = (coefficients.x * dot21 - coefficients.y * dot20) * coefficients.w;
+    float3 weights = max(float3(1 - bWeight - cWeight, bWeight, cWeight), 0);
     weights *= GridFrequency / (weights.x + weights.y + weights.z);
-    int3 rounded = (int3)round(weights);
-    float3 differences = abs(rounded - weights);
+    int3 current = (int3)round(weights);
+    float3 differences = abs(current - weights);
     if (differences.x >= differences.y && differences.x >= differences.z)
-        rounded.x = GridFrequency - rounded.y - rounded.z;
+        current.x = GridFrequency - current.y - current.z;
     else if (differences.y >= differences.z)
-        rounded.y = GridFrequency - rounded.x - rounded.z;
+        current.y = GridFrequency - current.x - current.z;
     else
-        rounded.z = GridFrequency - rounded.x - rounded.y;
+        current.z = GridFrequency - current.x - current.y;
 
-    int seedIndex = face * (((GridFrequency + 1) * (GridFrequency + 2)) >> 1)
-        + rounded.x * (GridFrequency + 1) - ((rounded.x * (rounded.x - 1)) >> 1) + rounded.y;
-    int current = (int)GridSeeds.Load(int3((uint)seedIndex % (uint)GridDataWidth, (uint)seedIndex / (uint)GridDataWidth, 0)).x;
-
-    // On a convex polyhedral adjacency graph, ascent of this linear objective
-    // reaches a global maximum in exact arithmetic (ties use decreasing tile ID).
-    // Eight iterations is a workload budget, not a proven convergence bound.
-    // Expose budget exhaustion rather than silently returning an approximate tile.
+    // On a convex polyhedral adjacency graph, minimizing squared chord distance on the
+    // unit sphere reaches the exact Voronoi cell while keeping float32 normalization noise orthogonal.
+    // Eight iterations is a workload budget; expose exhaustion rather than returning an approximate tile.
+    float3 stepVecs[6] = { -ab, -ac, -bc, ab, ac, bc };
+    float3 curPos = a * current.x + b * current.y + c * current.z;
+    float3 delta = unitDirection - normalize(curPos);
+    float bestDistSq = dot(delta, delta);
     [loop] for (int iteration = 0; iteration < 8; iteration++)
     {
-        float4 center = LoadTileData(current * 3);
-        int3 neighborsA = (int3)LoadTileData(current * 3 + 1).xyz;
-        int3 neighborsB = (int3)LoadTileData(current * 3 + 2).xyz;
-        int best = current;
-        float3 bestCenter = center.xyz;
-        [loop] for (int neighbor = 0; neighbor < (int)center.w; neighbor++)
+        int3 best = current;
+        float3 bestPos = curPos;
+        [unroll] for (int neighbor = 0; neighbor < 6; neighbor++)
         {
-            int candidate = neighbor < 3 ? neighborsA[min(neighbor, 2)] : neighborsB[max(neighbor - 3, 0)];
-            float3 candidateCenter = LoadTileData(candidate * 3).xyz;
-            // Compare center differences, avoiding subtraction of two dots near 1.
-            precise float3 products = direction * (candidateCenter - bestCenter);
-            precise float difference = (products.x + products.y) + products.z;
-            if (difference > 0 || (difference == 0 && candidate < best))
+            int3 candidate = current + NeighborOffsets[neighbor];
+            if (all(candidate >= 0))
             {
-                best = candidate;
-                bestCenter = candidateCenter;
+                float3 candPos = curPos + stepVecs[neighbor];
+                float3 candDelta = unitDirection - normalize(candPos);
+                float candDistSq = dot(candDelta, candDelta);
+                if (candDistSq < bestDistSq)
+                {
+                    best = candidate;
+                    bestPos = candPos;
+                    bestDistSq = candDistSq;
+                }
             }
         }
-        if (best == current) return current;
+        if (all(best == current)) return GetTileId(face, current);
         current = best;
+        curPos = bestPos;
     }
     return -1;
 }
@@ -118,15 +157,13 @@ float4 TilePixelShaderFunction(VertexShaderOutput input) : COLOR0
     float2 tangents = tan(facePoint * 0.78539816339);
     tangents.x = abs(facePoint.x) == 1 ? facePoint.x : tangents.x;
     tangents.y = abs(facePoint.y) == 1 ? facePoint.y : tangents.y;
-    // Positive direction scaling cancels in projection and preserves tile comparisons.
-    float3 direction = mul(float4(tangents.x, 1, -tangents.y, 0), FaceOrientation).xyz;
-    int tile = LocateGpuTile(direction);
+    float3 unitDirection = normalize(mul(float4(tangents.x, 1, -tangents.y, 0), FaceOrientation).xyz);
+    int tile = LocateGpuTile(unitDirection);
     if (tile < 0) return float4(1, 0, 1, 1);
-    float4 color = TileDisplayColors.Load(int3((uint)tile % (uint)GridDataWidth, (uint)tile / (uint)GridDataWidth, 0));
+    float4 color = TileDisplayColors.Load(int3((uint)tile % (uint)TileColorsWidth, (uint)tile / (uint)TileColorsWidth, 0));
     if (tile == TileSelected)
     {
         color.rgb = lerp(color.rgb, float3(1, 1, 1), 0.16);
-        float3 unitDirection = normalize(direction);
         float border = 0;
         [loop] for (int edge = 0; edge < BorderCount; edge++)
         {
