@@ -1,0 +1,13 @@
+{
+    "url":  "https://github.com/luorijun/v3like/releases/download/assets-v2/world-assets-v2.zip",
+    "files":  [
+                  {
+                      "path":  "Content/surface.bin",
+                      "sha256":  "CB2C44C6B4D7B81B343F18D483A8C0DDB5A14AE04C00527C6071F4919F27EDB1"
+                  },
+                  {
+                      "path":  "Content/terrain.bin",
+                      "sha256":  "2A375507EB2AAB1D7D5F39BA675F3190900025C211623CF91433DCA4C8E27C62"
+                  }
+              ]
+}

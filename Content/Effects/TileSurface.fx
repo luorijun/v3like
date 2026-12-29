@@ -56,6 +56,18 @@ float4 SolidPixelShaderFunction(VertexShaderOutput input) : COLOR0
     return float4(SurfaceColor, 1.0);
 }
 
+float3 WarpBarycentric(float3 u)
+{
+    float3 d = 1.0 - u;
+    return u * (1.0 + d * (0.70 - 0.40 * d)) + 0.60 * u.x * u.y * u.z;
+}
+
+float3 EvalTileCenter(float3 a, float3 b, float3 c, int3 coord, float invFreq)
+{
+    float3 w = WarpBarycentric((float3)coord * invFreq);
+    return normalize(a * w.x + b * w.y + c * w.z);
+}
+
 int ResolveEdgeTileId(int first, int second, int edgeId, int firstWeight, int secondWeight)
 {
     int t = first < second ? secondWeight : firstWeight;
@@ -99,15 +111,24 @@ int LocateGpuTile(float3 unitDirection)
     float3 c = FaceVertexC[face].xyz;
     float3 ab = b - a;
     float3 ac = c - a;
-    float3 bc = c - b;
     float3 offset = unitDirection * (plane.w / dot(plane.xyz, unitDirection)) - a;
     float dot20 = dot(offset, ab);
     float dot21 = dot(offset, ac);
     float4 coefficients = FaceProjectionCoeff[face];
     float bWeight = (coefficients.z * dot20 - coefficients.y * dot21) * coefficients.w;
     float cWeight = (coefficients.x * dot21 - coefficients.y * dot20) * coefficients.w;
-    float3 weights = max(float3(1 - bWeight - cWeight, bWeight, cWeight), 0);
-    weights *= GridFrequency / (weights.x + weights.y + weights.z);
+    float3 p = max(float3(1 - bWeight - cWeight, bWeight, cWeight), 0);
+    p /= (p.x + p.y + p.z);
+
+    float3 u = p;
+    [unroll] for (int step = 0; step < 3; step++)
+    {
+        float3 q = WarpBarycentric(u);
+        u = max(u + 0.95 * (p - q / (q.x + q.y + q.z)), 0.0);
+        u /= (u.x + u.y + u.z);
+    }
+
+    float3 weights = u * GridFrequency;
     int3 current = (int3)round(weights);
     float3 differences = abs(current - weights);
     if (differences.x >= differences.y && differences.x >= differences.z)
@@ -117,36 +138,30 @@ int LocateGpuTile(float3 unitDirection)
     else
         current.z = GridFrequency - current.x - current.y;
 
-    // On a convex polyhedral adjacency graph, minimizing squared chord distance on the
-    // unit sphere reaches the exact Voronoi cell while keeping float32 normalization noise orthogonal.
-    // Eight iterations is a workload budget; expose exhaustion rather than returning an approximate tile.
-    float3 stepVecs[6] = { -ab, -ac, -bc, ab, ac, bc };
-    float3 curPos = a * current.x + b * current.y + c * current.z;
-    float3 delta = unitDirection - normalize(curPos);
+    float invFreq = 1.0 / GridFrequency;
+    float3 center = EvalTileCenter(a, b, c, current, invFreq);
+    float3 delta = unitDirection - center;
     float bestDistSq = dot(delta, delta);
     [loop] for (int iteration = 0; iteration < 8; iteration++)
     {
         int3 best = current;
-        float3 bestPos = curPos;
         [unroll] for (int neighbor = 0; neighbor < 6; neighbor++)
         {
             int3 candidate = current + NeighborOffsets[neighbor];
             if (all(candidate >= 0))
             {
-                float3 candPos = curPos + stepVecs[neighbor];
-                float3 candDelta = unitDirection - normalize(candPos);
+                float3 candCenter = EvalTileCenter(a, b, c, candidate, invFreq);
+                float3 candDelta = unitDirection - candCenter;
                 float candDistSq = dot(candDelta, candDelta);
                 if (candDistSq < bestDistSq)
                 {
                     best = candidate;
-                    bestPos = candPos;
                     bestDistSq = candDistSq;
                 }
             }
         }
         if (all(best == current)) return GetTileId(face, current);
         current = best;
-        curPos = bestPos;
     }
     return -1;
 }

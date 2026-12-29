@@ -3,13 +3,15 @@ using Microsoft.Xna.Framework;
 
 namespace monogame.Grid;
 
-// Analytical icosahedral spherical grid: zero heap tables for centers, neighbors and GPU lookup.
+// Analytical icosahedral spherical grid with symmetric cubic equal-area barycentric warp.
 internal sealed class SphereGrid {
     internal const int BaseVertexCount = 12;
     internal const int BaseEdgeCount = 30;
     internal const int BaseFaceCount = 20;
     internal const int MaximumNeighborCount = 6;
     private const int LocateIterationLimit = 8;
+    private const int HintedLocateIterationLimit = 4;
+    private const float HintedEdgeMargin = 1e-5f;
 
     private static readonly int[,] s_faces = {
         { 0, 11, 5 }, { 0, 5, 1 }, { 0, 1, 7 }, { 0, 7, 10 }, { 0, 10, 11 },
@@ -30,6 +32,8 @@ internal sealed class SphereGrid {
     private static readonly int[,] s_vertexNeighbors = CreateVertexNeighbors();
     private static readonly FaceData[] s_facesData = CreateFaceData();
 
+    private readonly float _invFrequency;
+
     internal static FaceGpuTables GpuFaceTables { get; } = CreateGpuFaceTables();
 
     internal int Frequency { get; }
@@ -47,6 +51,7 @@ internal sealed class SphereGrid {
         }
 
         Frequency = frequency;
+        _invFrequency = 1.0f / frequency;
         TileCount = 10 * frequency * frequency + 2;
         EdgeInteriorCount = frequency - 1;
         FaceInteriorCount = (int)((long)(frequency - 1) * (frequency - 2) / 2);
@@ -64,9 +69,15 @@ internal sealed class SphereGrid {
             var edgeId = local / EdgeInteriorCount;
             var t = local % EdgeInteriorCount + 1;
             var (first, second) = s_edgeVertices[edgeId];
+            var u = (Frequency - t) * _invFrequency;
+            var v = t * _invFrequency;
+            var du = 1.0f - u;
+            var dv = 1.0f - v;
+            var wu = u * (1.0f + du * (0.70f - 0.40f * du));
+            var wv = v * (1.0f + dv * (0.70f - 0.40f * dv));
             return Vector3.Normalize(
-                s_baseVertices[first] * (Frequency - t)
-                + s_baseVertices[second] * t
+                s_baseVertices[first] * wu
+                + s_baseVertices[second] * wv
             );
         }
 
@@ -114,7 +125,58 @@ internal sealed class SphereGrid {
 
     internal int Locate(in Vector3 direction) {
         var unitDirection = Vector3.Normalize(direction);
-        var faceIndex = 0;
+        return LocateCore(unitDirection, out _, out _, out _, out _);
+    }
+
+    // Fast path for coherent scanline sampling: keeps face/coord hint inside the triangle interior
+    // and falls back to full analytical LocateCore whenever crossing faces or exceeding 4 steps.
+    internal int LocateHinted(in Vector3 unitDirection, ref int faceHint, ref int hi, ref int hj, ref int hk) {
+        if ((uint)faceHint < BaseFaceCount) {
+            ref readonly var face = ref s_facesData[faceHint];
+            if (Vector3.Dot(unitDirection, face.EdgeNormalAB) >= HintedEdgeMargin
+                && Vector3.Dot(unitDirection, face.EdgeNormalBC) >= HintedEdgeMargin
+                && Vector3.Dot(unitDirection, face.EdgeNormalCA) >= HintedEdgeMargin) {
+                var ci = hi;
+                var cj = hj;
+                var ck = hk;
+                if (HillClimb(faceHint, unitDirection, ref ci, ref cj, ref ck, HintedLocateIterationLimit)) {
+                    hi = ci;
+                    hj = cj;
+                    hk = ck;
+                    return GetTileId(faceHint, ci, cj, ck);
+                }
+            }
+        }
+
+        return LocateCore(unitDirection, out faceHint, out hi, out hj, out hk);
+    }
+
+    internal int GetTileId(int faceIndex, int i, int j, int k) {
+        ref readonly var face = ref s_facesData[faceIndex];
+        if (i == Frequency) {
+            return face.VertexA;
+        }
+        if (j == Frequency) {
+            return face.VertexB;
+        }
+        if (k == Frequency) {
+            return face.VertexC;
+        }
+        if (k == 0) {
+            return GetEdgeTileId(face.VertexA, face.VertexB, face.EdgeAB, i, j);
+        }
+        if (j == 0) {
+            return GetEdgeTileId(face.VertexA, face.VertexC, face.EdgeAC, i, k);
+        }
+        if (i == 0) {
+            return GetEdgeTileId(face.VertexB, face.VertexC, face.EdgeBC, j, k);
+        }
+
+        return GetFaceInteriorTileId(faceIndex, i, j);
+    }
+
+    private int LocateCore(in Vector3 unitDirection, out int faceIndex, out int ci, out int cj, out int ck) {
+        faceIndex = 0;
         var maximumDot = float.NegativeInfinity;
         for (var index = 0; index < s_facesData.Length; index++) {
             var dot = Vector3.Dot(unitDirection, s_facesData[index].Normal);
@@ -139,16 +201,30 @@ internal sealed class SphereGrid {
         b = MathF.Max(0.0f, b);
         c = MathF.Max(0.0f, c);
         var inverseSum = 1.0f / (a + b + c);
-        a *= inverseSum;
-        b *= inverseSum;
-        c *= inverseSum;
+        var px = a * inverseSum;
+        var py = b * inverseSum;
+        var pz = c * inverseSum;
 
-        var ci = (int)MathF.Round(a * Frequency);
-        var cj = (int)MathF.Round(b * Frequency);
-        var ck = (int)MathF.Round(c * Frequency);
-        var differenceI = MathF.Abs(ci - a * Frequency);
-        var differenceJ = MathF.Abs(cj - b * Frequency);
-        var differenceK = MathF.Abs(ck - c * Frequency);
+        // Three damped fixed-point iterations invert the cubic barycentric warp without sqrt.
+        float eu = px, ev = py, ew = pz;
+        for (var step = 0; step < 3; step++) {
+            WarpBarycentric(eu, ev, ew, out var qu, out var qv, out var qw);
+            var qInv = 1.0f / (qu + qv + qw);
+            eu = MathF.Max(0.0f, eu + 0.95f * (px - qu * qInv));
+            ev = MathF.Max(0.0f, ev + 0.95f * (py - qv * qInv));
+            ew = MathF.Max(0.0f, ew + 0.95f * (pz - qw * qInv));
+            var norm = 1.0f / (eu + ev + ew);
+            eu *= norm;
+            ev *= norm;
+            ew *= norm;
+        }
+
+        ci = (int)MathF.Round(eu * Frequency);
+        cj = (int)MathF.Round(ev * Frequency);
+        ck = (int)MathF.Round(ew * Frequency);
+        var differenceI = MathF.Abs(ci - eu * Frequency);
+        var differenceJ = MathF.Abs(cj - ev * Frequency);
+        var differenceK = MathF.Abs(ck - ew * Frequency);
         if (differenceI >= differenceJ && differenceI >= differenceK) {
             ci = Frequency - cj - ck;
         }
@@ -159,10 +235,15 @@ internal sealed class SphereGrid {
             ck = Frequency - ci - cj;
         }
 
+        HillClimb(faceIndex, unitDirection, ref ci, ref cj, ref ck, LocateIterationLimit);
+        return GetTileId(faceIndex, ci, cj, ck);
+    }
+
+    private bool HillClimb(int faceIndex, in Vector3 unitDirection, ref int ci, ref int cj, ref int ck, int maxIterations) {
         // Compare squared chord distance on the unit sphere so radial normalization rounding
         // error stays orthogonal to the comparison and cannot flip narrow tile boundaries.
         var bestDistSq = Vector3.DistanceSquared(unitDirection, EvaluateCenter(faceIndex, ci, cj, ck));
-        for (var iteration = 0; iteration < LocateIterationLimit; iteration++) {
+        for (var iteration = 0; iteration < maxIterations; iteration++) {
             var bi = ci;
             var bj = cj;
             var bk = ck;
@@ -189,7 +270,7 @@ internal sealed class SphereGrid {
             }
 
             if (!improved) {
-                return GetTileId(faceIndex, ci, cj, ck);
+                return true;
             }
 
             ci = bi;
@@ -197,31 +278,17 @@ internal sealed class SphereGrid {
             ck = bk;
         }
 
-        return GetTileId(faceIndex, ci, cj, ck);
+        return false;
     }
 
-    internal int GetTileId(int faceIndex, int i, int j, int k) {
-        ref readonly var face = ref s_facesData[faceIndex];
-        if (i == Frequency) {
-            return face.VertexA;
-        }
-        if (j == Frequency) {
-            return face.VertexB;
-        }
-        if (k == Frequency) {
-            return face.VertexC;
-        }
-        if (k == 0) {
-            return GetEdgeTileId(face.VertexA, face.VertexB, face.EdgeAB, i, j);
-        }
-        if (j == 0) {
-            return GetEdgeTileId(face.VertexA, face.VertexC, face.EdgeAC, i, k);
-        }
-        if (i == 0) {
-            return GetEdgeTileId(face.VertexB, face.VertexC, face.EdgeBC, j, k);
-        }
-
-        return GetFaceInteriorTileId(faceIndex, i, j);
+    private static void WarpBarycentric(float u, float v, float w, out float wu, out float wv, out float ww) {
+        var du = 1.0f - u;
+        var dv = 1.0f - v;
+        var dw = 1.0f - w;
+        var t = 0.60f * u * v * w;
+        wu = u * (1.0f + du * (0.70f - 0.40f * du)) + t;
+        wv = v * (1.0f + dv * (0.70f - 0.40f * dv)) + t;
+        ww = w * (1.0f + dw * (0.70f - 0.40f * dw)) + t;
     }
 
     private void ValidateTileId(int tileId) {
@@ -270,9 +337,10 @@ internal sealed class SphereGrid {
         destination[count++] = GetTileId(faceIndex, i2, j2, Frequency - i2 - j2);
     }
 
-    private static Vector3 EvaluateCenter(int faceIndex, int i, int j, int k) {
+    private Vector3 EvaluateCenter(int faceIndex, int i, int j, int k) {
         ref readonly var face = ref s_facesData[faceIndex];
-        return Vector3.Normalize(face.A * i + face.B * j + face.C * k);
+        WarpBarycentric(i * _invFrequency, j * _invFrequency, k * _invFrequency, out var wu, out var wv, out var ww);
+        return Vector3.Normalize(face.A * wu + face.B * wv + face.C * ww);
     }
 
     private int GetEdgeTileId(int first, int second, int edgeId, int firstWeight, int secondWeight) {
@@ -425,7 +493,13 @@ internal sealed class SphereGrid {
             var ab = b - a;
             var ac = c - a;
             var normal = Vector3.Normalize(Vector3.Cross(ab, ac));
-            if (Vector3.Dot(normal, a) <= 0.0f) {
+            var edgeNormalAB = Vector3.Normalize(Vector3.Cross(a, b));
+            var edgeNormalBC = Vector3.Normalize(Vector3.Cross(b, c));
+            var edgeNormalCA = Vector3.Normalize(Vector3.Cross(c, a));
+            if (Vector3.Dot(normal, a) <= 0.0f
+                || Vector3.Dot(edgeNormalAB, c) <= 0.0f
+                || Vector3.Dot(edgeNormalBC, a) <= 0.0f
+                || Vector3.Dot(edgeNormalCA, b) <= 0.0f) {
                 throw new InvalidOperationException(
                     $"Logical-grid base face {faceIndex} is not counter-clockwise."
                 );
@@ -436,6 +510,7 @@ internal sealed class SphereGrid {
             var dot11 = Vector3.Dot(ac, ac);
             faces[faceIndex] = new FaceData(
                 a, b, c, ab, ac, normal,
+                edgeNormalAB, edgeNormalBC, edgeNormalCA,
                 Vector3.Dot(normal, a),
                 dot00, dot01, dot11,
                 1.0f / (dot00 * dot11 - dot01 * dot01),
@@ -479,6 +554,9 @@ internal sealed class SphereGrid {
         Vector3 AB,
         Vector3 AC,
         Vector3 Normal,
+        Vector3 EdgeNormalAB,
+        Vector3 EdgeNormalBC,
+        Vector3 EdgeNormalCA,
         float PlaneDistance,
         float Dot00,
         float Dot01,

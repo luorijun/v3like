@@ -8,9 +8,10 @@
 
 ## 从源码运行
 
-在 Windows 上安装 .NET 9 SDK，在项目根目录执行：
+在 Windows 上安装 .NET 9 SDK，在项目根目录先同步地图资产，再运行项目（如需本地重新构建地图资产，见 [静态资产准备](docs/assets.md)）：
 
 ```powershell
+./Content/SyncAssets.ps1
 dotnet run
 ```
 

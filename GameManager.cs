@@ -26,6 +26,11 @@ internal static class GameManager {
         game.Content.RootDirectory = "Content";
         var surface = SurfaceReader.Read();
         var terrain = TerrainReader.Read();
+        if (surface.Frequency != terrain.Frequency) {
+            throw new InvalidDataException(
+                $"Surface grid frequency ({surface.Frequency}) does not match terrain grid frequency ({terrain.Frequency})."
+            );
+        }
         SurfaceEffect = game.Content.Load<Effect>("Effects/TileSurface");
         var fontPath = Path.Combine(AppContext.BaseDirectory, "Content", "Gui", "font");
         var fontData = File.ReadAllText(fontPath + ".fnt");

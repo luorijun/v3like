@@ -35,6 +35,15 @@ jobs:
       - name: Restore tools
         run: dotnet tool restore
 
+      - name: Cache world assets
+        uses: actions/cache@v4
+        with:
+          path: Content/*.bin
+          key: world-assets-${{ hashFiles('Content/assets.json') }}
+
+      - name: Sync world assets
+        run: ./Content/SyncAssets.ps1
+
       - name: Publish Windows x64
         run: dotnet publish monogame.csproj -c Release -r win-x64 --self-contained true -o artifacts/publish
 
@@ -44,7 +53,8 @@ jobs:
             'monogame.exe', 'monogame.dll', 'monogame.runtimeconfig.json',
             'MonoGame.Framework.dll', 'ImGui.NET.dll', 'cimgui.dll',
             'coreclr.dll', 'hostfxr.dll', 'System.Windows.Forms.dll',
-            'Content/Effects/TileSurface.xnb'
+            'Content/Effects/TileSurface.xnb',
+            'Content/surface.bin', 'Content/terrain.bin'
           )
           foreach ($file in $required) {
             if (!(Test-Path -LiteralPath "artifacts/publish/$file" -PathType Leaf)) {

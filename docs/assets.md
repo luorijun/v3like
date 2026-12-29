@@ -1,6 +1,8 @@
 # 静态资产准备
 
-本文供重建或更新静态资产的开发者使用。普通运行直接使用仓库中的资产，无需执行以下步骤。
+地图二进制资产（`Content/*.bin`）不纳入 Git 仓库，由 [assets.json](../Content/assets.json) 登记版本与校验和，并通过 [SyncAssets.ps1](../Content/SyncAssets.ps1) 在本地或 CI 中同步；界面字体位图（`Content/Gui/font.png` 与 `font.fnt`）体积很小，仍随仓库保留。
+
+本文供需要同步、重建或发布静态资产的开发者使用。普通运行只需执行 `./Content/SyncAssets.ps1`，无需安装 GMT。
 
 按本次任务选择流程：
 
@@ -24,7 +26,7 @@ gmt --version
 | 需要更新的资产 | 本地源文件 | 生成产物 |
 |---|---|---|
 | 掩膜 | `artifacts/surface/earth-mask-01m.nc` | `Content/surface.bin` |
-| 高程 | `artifacts/terrain/earth-relief-06m.nc` | `Content/terrain.bin` |
+| 高程 | `artifacts/terrain/earth-relief-01m.nc` | `Content/terrain.bin` |
 
 **复现已有资产时**，优先使用留存的源文件，将其放到表中的对应位置，并与文末输入记录核对 GMT 版本和源文件 SHA-256。还需使用对应的代码版本；相同输入不代表不同生成代码会得到相同产物。
 
@@ -41,7 +43,7 @@ gmt grdcut "@earth_mask_01m_g" -R-180/180/-90/90 "-Gartifacts/surface/earth-mask
 
 ```powershell
 New-Item -ItemType Directory -Force artifacts/terrain | Out-Null
-gmt grdconvert "@earth_relief_06m_g" -Gartifacts/terrain/earth-relief-06m.nc -V
+gmt grdcut "@earth_relief_01m_g" -R-180/180/-90/90 "-Gartifacts/terrain/earth-relief-01m.nc" -V
 ```
 
 对本次准备的源文件执行检查，确认 GMT 能读取文件、栅格覆盖全球，并记录 SHA-256。只执行对应资产的命令：
@@ -52,15 +54,15 @@ Get-FileHash artifacts/surface/earth-mask-01m.nc -Algorithm SHA256
 ```
 
 ```powershell
-gmt grdinfo artifacts/terrain/earth-relief-06m.nc
-Get-FileHash artifacts/terrain/earth-relief-06m.nc -Algorithm SHA256
+gmt grdinfo artifacts/terrain/earth-relief-01m.nc
+Get-FileHash artifacts/terrain/earth-relief-01m.nc -Algorithm SHA256
 ```
 
 重新下载不保证得到历史记录中的同一文件。若校验和不同，应先确认输入变化；作为新输入使用时，更新来源记录，不把它视为已有输入的复现。
 
 ### 3. 生成资产
 
-源文件准备完成后，执行对应命令。两项可以独立生成，没有先后依赖。
+源文件准备完成后，执行对应命令。更新 `surface.bin` 与 `terrain.bin` 时应使用相同的网格频率（可选 `[frequency]` 参数，默认 `1432`）；传入掩膜源文件可确保地形统计严格隔离海岸两侧的陆地与海底样本：
 
 掩膜：
 
@@ -71,7 +73,7 @@ dotnet run -c Debug -- --build-surface artifacts/surface/earth-mask-01m.nc
 高程：
 
 ```powershell
-dotnet run -c Debug -- --build-terrain artifacts/terrain/earth-relief-06m.nc
+dotnet run -c Debug -- --build-terrain artifacts/terrain/earth-relief-01m.nc artifacts/surface/earth-mask-01m.nc
 ```
 
 等待命令成功结束并输出 `Wrote ...`，确认对应的 `Content` 资产已生成。若命令报错，先处理错误，再进行验证。
@@ -88,9 +90,10 @@ dotnet run
 
 提交前完成以下交接：
 
-- 提交本次更新的 `Content/surface.bin` 或 `Content/terrain.bin`；两项都更新时一并提交。
-- 输入有变化时，同步更新本文末尾的来源、GMT 版本、源文件 SHA-256 和引用记录。
-- 在版本库外留存对应源文件；`artifacts` 中的源文件和中间文件不随资产提交。下载命令不能代替历史源文件的留存。
+- 执行 `./Content/SyncAssets.ps1 -Pack` 将最新地图资产打包到 `artifacts/` 并更新 [assets.json](../Content/assets.json) 中的 SHA-256 校验和；若需切换新 Release 标签，同时传入 `-Url` 参数。
+- 将生成的 `artifacts/world-assets-*.zip` 上传至对应的 GitHub Release（`Content/*.bin` 不提交到 Git）。
+- 提交更新后的 `Content/assets.json`；输入源有变化时，同步更新本文末尾的来源、GMT 版本、源文件 SHA-256 和引用记录。
+- 在版本库外留存对应源文件；`artifacts` 中的源文件、中间文件与压缩包不随代码提交。下载命令不能代替历史源文件的留存。
 
 ## 界面字体
 
@@ -126,13 +129,13 @@ dotnet run
 
 ### 高程
 
-- 来源：GMT `earth_relief_06m_g`；源文件元数据标注为 SRTM15_V2.7 经 31.5 km 高斯滤波生成。
+- 来源：GMT `earth_relief_01m_g`；1 角分全球地形与海底高程栅格，由 SRTM15_V2.7 派生。
 - 引用：[Tozer et al., 2019](https://doi.org/10.1029/2019EA000658)。
-- 准备方式：使用上文 `grdconvert` 命令生成。
+- 准备方式：使用上文 `grdcut` 命令生成。
 - GMT 版本：6.7.0。
-- 源文件：`earth-relief-06m.nc`。
+- 源文件：`earth-relief-01m.nc`。
 - SHA-256：
 
 ```text
-08FEB427A4BB72DD56848E5A7B5B3FC4C914DBB3201AFC9227AD1A9C77B93F52
+594A4BA5CC89ECD5EE2B78E1C0235463E61CCE51630B2A1896F5FE901EB226EF
 ```

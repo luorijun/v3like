@@ -57,3 +57,6 @@ TestResult.xml
 nunit-*.xml
 
 gmt.history
+
+# Generated world map binaries (managed via Content/assets.json and SyncAssets.ps1)
+Content/*.bin

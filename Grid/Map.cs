@@ -14,13 +14,11 @@ internal enum TerrainKind { Plain, Hill, Mountain, ShallowWater, DeepWater }
 
 // Owns tile interaction and display data. Shared assets belong to GameManager.
 internal sealed class Map : IDisposable {
-    internal const int Frequency = 358;
-    internal const int TileCount = 10 * Frequency * Frequency + 2;
     private const int MaxTextureSize = 16384;
 
-    private readonly SphereGrid _grid = new(Frequency);
+    private readonly SphereGrid _grid;
     private readonly Texture2D _tileDisplayColors;
-    private readonly Color[] _displayColorBuffer = new Color[TileCount];
+    private readonly Color[] _displayColorBuffer;
 
     private readonly EffectParameter _tileDisplayColorsParameter;
     private readonly EffectParameter _tileColorsWidthParameter;
@@ -52,9 +50,12 @@ internal sealed class Map : IDisposable {
         if (!Enum.IsDefined(config.Mode)) {
             throw new ArgumentOutOfRangeException(nameof(config), "Unknown map mode.");
         }
-        if ((long)TileCount > (long)MaxTextureSize * MaxTextureSize) {
-            throw new InvalidOperationException($"TileCount {TileCount} exceeds maximum 2D texture capacity.");
+
+        _grid = new SphereGrid(GameManager.Surface.Frequency);
+        if ((long)_grid.TileCount > (long)MaxTextureSize * MaxTextureSize) {
+            throw new InvalidOperationException($"TileCount {_grid.TileCount} exceeds maximum 2D texture capacity.");
         }
+        _displayColorBuffer = new Color[_grid.TileCount];
 
         Mode = config.Mode;
         BorderWidth = config.BorderWidth;
@@ -76,8 +77,8 @@ internal sealed class Map : IDisposable {
         GetRequiredParameter(effect, "FaceProjectionCoeff").SetValue(tables.ProjectionCoeff);
         GetRequiredParameter(effect, "FaceEdges").SetValue(tables.Edges);
 
-        var textureWidth = CalculateTextureWidth(TileCount);
-        var textureHeight = (TileCount + textureWidth - 1) / textureWidth;
+        var textureWidth = CalculateTextureWidth(_grid.TileCount);
+        var textureHeight = (_grid.TileCount + textureWidth - 1) / textureWidth;
         _tileDisplayColors = new Texture2D(
             graphicsDevice,
             textureWidth,
@@ -139,7 +140,7 @@ internal sealed class Map : IDisposable {
     internal void Bind() {
         _tileDisplayColorsParameter.SetValue(_tileDisplayColors);
         _tileColorsWidthParameter.SetValue(_tileDisplayColors.Width);
-        _gridFrequencyParameter.SetValue(Frequency);
+        _gridFrequencyParameter.SetValue(_grid.Frequency);
         _tileSelectedParameter.SetValue(TileSelected ?? -1);
         _borderEdgesParameter.SetValue(_borderEdges);
         _borderCountParameter.SetValue(_borderCount);
@@ -148,8 +149,8 @@ internal sealed class Map : IDisposable {
     // Call on the graphics thread before drawing.
     internal void UpdateDisplayColors(int firstTileId, Color[] colors) {
         ArgumentNullException.ThrowIfNull(colors);
-        if (firstTileId < 0 || firstTileId > TileCount
-            || colors.Length > TileCount - firstTileId) {
+        if (firstTileId < 0 || firstTileId > _grid.TileCount
+            || colors.Length > _grid.TileCount - firstTileId) {
             throw new ArgumentOutOfRangeException(nameof(firstTileId));
         }
 
